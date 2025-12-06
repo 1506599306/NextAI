@@ -4,7 +4,6 @@ import {
 } from "langchain/text_splitter";
 import { OpenAIEmbeddings } from "langchain/embeddings/openai";
 import { MemoryVectorStore } from "langchain/vectorstores/memory";
-import { ConversationalRetrievalChain } from "langchain/chains";
 import { ChatOpenAI } from "langchain/chat_models/openai";
 import { PromptTemplate } from "langchain/prompts";
 
@@ -142,6 +141,40 @@ const splitDocumentsByStructure = (docs) => {
   return structuredDocs.length ? structuredDocs : docs;
 };
 
+const formatChatHistory = (history = []) => {
+  if (!history.length) return "";
+
+  return history
+    .map(
+      ({ question, answer }, idx) =>
+        `Human ${idx + 1}: ${question}\nAI ${idx + 1}: ${
+          answer ?? "No recorded response."
+        }`
+    )
+    .join("\n\n");
+};
+
+const condenseFollowUpQuestion = async (llm, history, question) => {
+  if (!history.length) return question;
+
+  const formattedHistory = formatChatHistory(history);
+  const condensePrompt = `You rewrite follow-up questions into standalone questions for document retrieval.
+Conversation so far:
+${formattedHistory}
+
+Follow-up question: ${question}
+
+Standalone question:`;
+
+  try {
+    const condensed = await llm.predict(condensePrompt);
+    return condensed?.trim() ? condensed.trim() : question;
+  } catch (error) {
+    console.error("Failed to condense question:", error);
+    return question;
+  }
+};
+
 // NOTE: change this default filePath to any of your default file name
 const chat = async (filePath = "./uploads/Ma.pdf", query, chatHistory = []) => {
   const loader = new PDFLoader(filePath);
@@ -179,37 +212,61 @@ const chat = async (filePath = "./uploads/Ma.pdf", query, chatHistory = []) => {
     openAIApiKey: process.env.REACT_APP_OPENAI_API_KEY,
   });
 
+  const formattedHistory = formatChatHistory(chatHistory);
+  const standaloneQuestion = await condenseFollowUpQuestion(
+    model,
+    chatHistory,
+    query
+  );
+
   const baseRetriever = vectorStore.asRetriever({
     k: DEFAULT_RETRIEVED_DOCS,
   });
   const multiQueryRetriever = buildMultiQueryRetriever(model, baseRetriever);
 
-  const template = `Use the following pieces of context to answer the question at the end.
-If you don't know the answer, just say that you don't know, don't try to make up an answer.
-Use three sentences maximum and keep the answer as concise as possible.
+  const template = `You are a conversational research assistant. Use the conversation history to understand intent, and follow the rules below:
+1. If the user refers to something said earlier, answer using the chat history even if it is not in the documents.
+2. If the user asks about the uploaded documents, ground the answer in the provided context and cite the relevant section/page.
+3. If neither history nor context contains the answer, briefly say you don't know or offer a reasonable next step—do not fabricate details.
+4. Keep answers concise, but feel free to rephrase/summarize for clarity.
 
+Conversation so far:
+{chat_history}
 
+Document context (may be empty):
 {context}
-Question: {question}
+
+Current Question: {question}
 Helpful Answer:`;
 
   const qaPrompt = PromptTemplate.fromTemplate(template);
 
-  const chain = ConversationalRetrievalChain.fromLLM(
-    model,
-    multiQueryRetriever,
-    {
-      qaPrompt,
-      // returnSourceDocuments: true,
-    }
+  const retrievedDocs = await multiQueryRetriever.getRelevantDocuments(
+    standaloneQuestion
   );
 
-  const response = await chain.call({
-    question: query,
-    chat_history: chatHistory,
+  const contextForPrompt = retrievedDocs.length
+    ? retrievedDocs
+        .map((doc, idx) => {
+          const source = doc.metadata?.source ?? `Doc ${idx + 1}`;
+          const page =
+            doc.metadata?.loc?.pageNumber !== undefined
+              ? ` (page ${doc.metadata.loc.pageNumber})`
+              : "";
+          return `Source: ${source}${page}\n${doc.pageContent}`;
+        })
+        .join("\n\n")
+    : "No relevant context retrieved from the document. Answer with 'I don't know.' if needed.";
+
+  const promptInput = await qaPrompt.format({
+    chat_history: formattedHistory || "No prior conversation.",
+    context: contextForPrompt,
+    question: standaloneQuestion,
   });
 
-  return response;
+  const answer = await model.predict(promptInput);
+
+  return { text: answer };
 };
 
 export default chat;

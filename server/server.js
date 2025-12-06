@@ -50,13 +50,7 @@ app.get("/chat", async (req, res) => {
       return res.status(400).send("Question parameter is required.");
     }
 
-    const chatHistoryString = chatHistory
-      .map(
-        ({ question: q, answer: a }) => `Human: ${q}\nAI: ${a ?? "Unknown"}`
-      )
-      .join("\n");
-
-    const resp = await chat(filePath, question, chatHistoryString); // Pass the file path to your main function
+    const resp = await chat(filePath, question, chatHistory); // Pass the file path to your main function
     const answer = resp?.text ?? "No answer generated.";
 
     chatHistory = [...chatHistory, { question, answer }].slice(-10);
